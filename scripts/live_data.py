@@ -100,14 +100,51 @@ def from_tga():
     return []
 
 
+def from_nyfed_srf():
+    """SRF 常备回购便利: 最近 7 个自然日合计接受量 (十亿美元, 与面板口径一致)"""
+    url = "https://markets.newyorkfed.org/api/rp/repo/all/results/last/520.json"
+    ops = json.loads(fetch(url)).get("repo", {}).get("operations", [])
+    cutoff = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 7 * 86400))
+    total, last_d = 0.0, None
+    for o in ops:
+        d = o.get("operationDate", "")
+        if d >= cutoff:
+            total += (o.get("totalAmtAccepted") or 0) / 1e9
+            if last_d is None or d > last_d:
+                last_d = d
+    if last_d is None:
+        return []
+    return [item("SRF", "SRF 常备回购(7日)", "$B", last_d, total)]
+
+
+def from_yahoo_move():
+    """MOVE 美债波动率 (Yahoo ^MOVE, 失败则跳过该项)"""
+    url = "https://query1.finance.yahoo.com/v8/finance/chart/%5EMOVE?range=10d&interval=1d"
+    res = json.loads(fetch(url))["chart"]["result"][0]
+    closes = res["indicators"]["quote"][0]["close"]
+    ts = res["timestamp"]
+    for i in range(len(closes) - 1, -1, -1):  # 倒找最近一个非空收盘
+        if closes[i] is not None:
+            return [item("MOVE", "MOVE 美债波动率", "点",
+                         time.strftime("%Y-%m-%d", time.gmtime(ts[i])), float(closes[i]))]
+    return []
+
+
 # FRED 可选补充 (CI 网络可能被 FRED 拦截, 单次短超时探测)
-FRED_SERIES = [
+FRED_SERIES = [  # 序列键与宏观数据日报「流动性追踪」一节同源
     ("IORB",         "IORB 准备金利率",    "%", 1),
     ("WRESBAL",      "银行准备金",         "$B", 0.001),  # FRED 单位: 百万美元 → 十亿
     ("RRPONTSYD",    "ON RRP 隔夜逆回购",  "$B", 1),
+    ("RRPONTSYAWARD","ON RRP 中标利率",    "%", 1),
+    ("SOFR99",       "SOFR 第99分位",      "%", 1),
+    ("DCPF1M",       "1M AA 金融商票",     "%", 1),
+    ("WALCL",        "美联储总资产",       "$B", 0.001),
+    ("WTREGEN",      "TGA 周度(H.4.1)",    "$B", 0.001),
+    ("WREPOFOR",     "外国官方逆回购池",   "$B", 0.001),
+    ("SWPT",         "央行流动性互换",     "$B", 0.001),
     ("BAMLC0A0CM",   "投资级债 OAS",       "%", 1),
     ("BAMLH0A0HYM2", "高收益债 OAS",       "%", 1),
-    ("DTWEXBGS",     "广义美元指数",       "",  1),
+    ("DTWEXBGS",     "广义美元指数",       "", 1),
 ]
 
 
@@ -140,7 +177,8 @@ def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     items = []
     for name, fn in (("纽约联储", from_nyfed), ("美债收益率", from_treasury_yields),
-                     ("VIX", from_cboe_vix), ("TGA", from_tga), ("FRED", from_fred_optional)):
+                     ("VIX", from_cboe_vix), ("TGA", from_tga),
+                     ("SRF", from_nyfed_srf), ("MOVE", from_yahoo_move), ("FRED", from_fred_optional)):
         try:
             got = fn()
             items.extend(got)
@@ -148,11 +186,24 @@ def main():
         except Exception as e:
             print(f"[跳过] {name}: {e}")
 
-    # SOFR − IORB 利差 (bp) —— 仪表盘核心指标, IORB 可用时才算
+    # 衍生利差 —— 与宏观数据日报「流动性追踪」同口径, 全部只对同日数据计算
     by_k = {it["k"]: it for it in items}
-    if "SOFR" in by_k and "IORB" in by_k:
-        spread = round((by_k["SOFR"]["value"] - by_k["IORB"]["value"]) * 100, 1)
-        items.insert(0, item("SOFR-IORB", "SOFR − IORB 利差", "bp", by_k["SOFR"]["date"], spread))
+    derived = []
+    sofr = by_k.get("SOFR")
+    if sofr and "IORB" in by_k:
+        derived.append(item("SOFR-IORB", "SOFR − IORB 利差", "bp", sofr["date"],
+                            round((sofr["value"] - by_k["IORB"]["value"]) * 100, 1)))
+    if sofr and by_k.get("SOFR99", {}).get("date") == sofr["date"]:
+        derived.append(item("SOFR99-SOFR", "SOFR尾部价差(99分位−SOFR)", "bp", sofr["date"],
+                            round((by_k["SOFR99"]["value"] - sofr["value"]) * 100, 1)))
+    if sofr and by_k.get("DCPF1M", {}).get("date") == sofr["date"]:
+        derived.append(item("CP-SOFR", "商票 − SOFR 利差", "bp", sofr["date"],
+                            round((by_k["DCPF1M"]["value"] - sofr["value"]) * 100, 1)))
+    if all(k in by_k for k in ("WALCL", "WTREGEN", "RRPONTSYD")):
+        net = by_k["WALCL"]["value"] - by_k["WTREGEN"]["value"] - by_k["RRPONTSYD"]["value"]
+        derived.append(item("NETLIQ", "净流动性(WALCL−TGA−ONRRP)", "$B", by_k["WALCL"]["date"],
+                            round(net, 1)))
+    items = derived + items
 
     payload = {"updated": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()), "items": items}
     js = "window.LIVE_DATA = " + json.dumps(payload, ensure_ascii=False) + ";\n"
