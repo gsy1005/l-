@@ -150,10 +150,16 @@ FRED_SERIES = [  # 序列键与宏观数据日报「流动性追踪」一节同�
 
 def from_fred_optional():
     items = []
-    try:  # 先探测连通性, 10 秒超时
-        probe = fetch("https://fred.stlouisfed.org/graph/fredgraph.csv?id=IORB", timeout=10)
-    except Exception as e:
-        print("[跳过] FRED 全部 (不可达):", e)
+    probe = None
+    for attempt in range(3):  # CI 网络对 FRED 偶发拦截, 探测失败隔 5 秒重试
+        try:
+            probe = fetch("https://fred.stlouisfed.org/graph/fredgraph.csv?id=IORB", timeout=10)
+            break
+        except Exception as e:
+            print(f"[重试{attempt + 1}] FRED 探测:", e)
+            time.sleep(5)
+    if probe is None:
+        print("[跳过] FRED 全部 (3 次探测不可达)")
         return items
     for sid, label, unit, scale in FRED_SERIES:
         try:
